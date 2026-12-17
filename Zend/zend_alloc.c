@@ -522,6 +522,10 @@ static ZEND_COLD ZEND_NORETURN void zend_mm_hard_limit_error(zend_mm_heap *heap,
 	fflush(stderr);
 # endif
 
+	if (zend_on_hard_exit) {
+		zend_on_hard_exit();
+	}
+
 	_exit(137);
 }
 #endif /* ZEND_MM_LIMIT */
@@ -529,6 +533,11 @@ static ZEND_COLD ZEND_NORETURN void zend_mm_hard_limit_error(zend_mm_heap *heap,
 /* Returns FAILURE if allocation should fail (in case the heap is fallible).
  * When the soft limit is to be exceeded, a delayed OOM error is queued.
  * When the hard limit is to be exceeded, the function does not return.
+ *
+ * If gc=true and the soft limit is exceeded, zend_mm_gc() is executed to try to
+ * collect free pages. If it did and did_gc is given, the function returns
+ * FAILURE after setting *did_gc to true. This lets the caller perform a new
+ * attempt before failing.
  */
 static zend_always_inline zend_result zend_mm_check_limit(zend_mm_heap *heap, size_t add_size, bool gc, bool *did_gc ZEND_FILE_LINE_DC)
 {
@@ -538,6 +547,7 @@ static zend_always_inline zend_result zend_mm_check_limit(zend_mm_heap *heap, si
 		if (gc && zend_mm_gc(heap)) {
 			if (did_gc) {
 				*did_gc = true;
+				return FAILURE;
 			}
 		}
 		ZEND_ASSERT(heap->hard_limit >= heap->limit && heap->hard_limit >= heap->real_size);
@@ -907,6 +917,9 @@ static void *zend_mm_chunk_alloc_int(size_t size, size_t alignment)
 		/* chunk has to be aligned */
 		zend_mm_munmap(ptr, size);
 		ptr = zend_mm_mmap(size + alignment - REAL_PAGE_SIZE);
+		if (ptr == NULL) {
+			return NULL;
+		}
 #ifdef _WIN32
 		offset = ZEND_MM_ALIGNED_OFFSET(ptr, alignment);
 		if (offset != 0) {
@@ -1185,9 +1198,10 @@ get_chunk:
 			} else {
 				bool did_gc = false;
 				if (UNEXPECTED(zend_mm_check_limit(heap, ZEND_MM_CHUNK_SIZE, /* gc */ true, &did_gc ZEND_FILE_LINE_RELAY_CC) == FAILURE)) {
+					if (did_gc) {
+						goto get_chunk;
+					}
 					return NULL;
-				} else if (did_gc) {
-					goto get_chunk;
 				}
 
 				chunk = (zend_mm_chunk*)zend_mm_chunk_alloc(heap, ZEND_MM_CHUNK_SIZE, ZEND_MM_CHUNK_SIZE);
@@ -1851,8 +1865,9 @@ static zend_always_inline void *zend_mm_realloc_heap(zend_mm_heap *heap, void *p
 
 				/* Check if requested size fits into current bin */
 				if (size <= old_size) {
-					/* Check if truncation is necessary */
-					if (old_bin_num > 0 && size < bin_data_size[old_bin_num - 1]) {
+					/* Check if truncation is necessary. A size that fits the
+					 * bin below moves there, as efree_size() maps it to that bin. */
+					if (old_bin_num > 0 && size <= bin_data_size[old_bin_num - 1]) {
 						/* truncation */
 						ret = zend_mm_alloc_small(heap, ZEND_MM_SMALL_SIZE_TO_BIN(size) ZEND_FILE_LINE_RELAY_CC ZEND_FILE_LINE_ORIG_RELAY_CC);
 						if (UNEXPECTED(ret == NULL)) {
@@ -3683,11 +3698,6 @@ ZEND_API void ZEND_FASTCALL zend_handle_delayed_oom(void)
 
 	/* Bailout discards EG(current_execute_data). Would be better to avoid the bailout here. */
 	EG(current_execute_data) = execute_data;
-
-	/* This function may be called from the VM interrupt handler: opline is not
-	 * executed yet. Set opline_before_exception to NULL so
-	 * ZEND_HANDLE_EXCEPTION does not use it. */
-	EG(opline_before_exception) = NULL;
 
 	zend_mm_oom_info_dtor(info);
 	info->state = ZEND_OOM_STATE_HANDLED;
