@@ -334,9 +334,15 @@ static int pdo_firebird_stmt_describe(pdo_stmt_t *stmt, int colno) /* {{{ */
 static int pdo_firebird_stmt_get_column_meta(pdo_stmt_t *stmt, zend_long colno, zval *return_value)
 {
 	pdo_firebird_stmt *S = (pdo_firebird_stmt *) stmt->driver_data;
-	XSQLVAR *var = &S->out_sqlda.sqlvar[colno];
-
+	XSQLVAR *var;
 	enum pdo_param_type param_type;
+
+	if (colno >= stmt->column_count) {
+		ZVAL_EMPTY_ARRAY(return_value);
+		return 1;
+	}
+
+	var = &S->out_sqlda.sqlvar[colno];
 	if (var->sqlscale < 0) {
 		param_type = PDO_PARAM_STR;
 	} else {
@@ -430,14 +436,17 @@ static int php_firebird_fetch_blob(pdo_stmt_t *stmt, int colno, zval *result, IS
 			stat = isc_get_segment(H->isc_status, &blobh, &seg_len, chunk_size, ZSTR_VAL(str) + cur_len);
 		}
 
-		ZSTR_VAL(str)[len] = '\0';
-		ZVAL_STR(result, str);
-
 		if (H->isc_status[0] == 1 && (stat != 0 && stat != isc_segstr_eof && stat != isc_segment)) {
 			const char *msg = "Error reading from BLOB";
+			zend_string_efree(str);
 			php_firebird_error_stmt_with_info(stmt, "HY000", strlen("HY000"), msg, strlen(msg));
 			goto fetch_blob_end;
 		}
+
+		/* the server may send fewer bytes than the total length it announced */
+		ZSTR_LEN(str) = cur_len;
+		ZSTR_VAL(str)[cur_len] = '\0';
+		ZVAL_STR(result, str);
 	} else {
 		ZVAL_EMPTY_STRING(result);
 	}

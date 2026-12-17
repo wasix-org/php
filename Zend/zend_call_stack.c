@@ -492,7 +492,7 @@ static bool zend_call_stack_get_openbsd_pthread(zend_call_stack *stack)
 		return false;
 	}
 
-	stack->base = (char *)ss.ss_sp - ss.ss_size;
+	stack->base = ss.ss_sp;
 	stack->max_size = ss.ss_size - sysconf(_SC_PAGE_SIZE);
 
 	return true;
@@ -590,11 +590,13 @@ static bool zend_call_stack_get_netbsd_pthread(zend_call_stack *stack)
 
 	error = pthread_attr_getstack(&attr, &addr, &max_size);
 	if (error) {
+		pthread_attr_destroy(&attr);
 		return false;
 	}
 
 	error = pthread_attr_getguardsize(&attr, &guard_size);
 	if (error) {
+		pthread_attr_destroy(&attr);
 		return false;
 	}
 
@@ -604,6 +606,7 @@ static bool zend_call_stack_get_netbsd_pthread(zend_call_stack *stack)
 	stack->base = (char *)addr + max_size;
 	stack->max_size = max_size;
 
+	pthread_attr_destroy(&attr);
 	return true;
 }
 # else

@@ -981,15 +981,7 @@ PHPAPI ZEND_COLD void php_log_err_with_severity(const char *log_message, int sys
 			zend_string *error_time_str;
 
 			time(&error_time);
-#ifdef ZTS
-			if (!php_during_module_startup()) {
-				error_time_str = php_format_date("d-M-Y H:i:s e", 13, error_time, 1);
-			} else {
-				error_time_str = php_format_date("d-M-Y H:i:s e", 13, error_time, 0);
-			}
-#else
-			error_time_str = php_format_date("d-M-Y H:i:s e", 13, error_time, 1);
-#endif
+			error_time_str = php_format_date("d-M-Y H:i:s e", 13, error_time, PG(modules_activated) && EG(active));
 			len = spprintf(&tmp, 0, "[%s] %s%s", ZSTR_VAL(error_time_str), log_message, PHP_EOL);
 #ifdef PHP_WIN32
 			php_flock(fd, LOCK_EX);
@@ -1415,7 +1407,7 @@ static ZEND_COLD void php_error_cb(int orig_type, zend_string *error_filename, c
 		}
 	}
 
-	if (!Z_ISUNDEF(EG(last_fatal_error_backtrace))) {
+	if (EG(active) && !Z_ISUNDEF(EG(last_fatal_error_backtrace))) {
 		backtrace = zend_trace_to_string(Z_ARRVAL(EG(last_fatal_error_backtrace)), /* include_main */ true);
 	}
 
@@ -1978,6 +1970,14 @@ zend_result php_request_startup(void)
 		PG(modules_activated)=1;
 	} zend_catch {
 		retval = FAILURE;
+		/* cgi, fpm and litespeed skip php_request_shutdown() when startup fails */
+		if (SG(rfc1867_uploaded_files)) {
+			destroy_uploaded_files_hash();
+		}
+		if (SG(request_info).request_body) {
+			php_stream_close(SG(request_info).request_body);
+			SG(request_info).request_body = NULL;
+		}
 	} zend_end_try();
 
 	SG(sapi_started) = 1;
@@ -2294,6 +2294,7 @@ zend_result php_module_startup(sapi_module_struct *sf, zend_module_entry *additi
 	zuf.random_bytes_function = php_random_bytes_ex;
 	zuf.random_bytes_insecure_function = php_random_bytes_insecure_for_zend;
 	zend_startup(&zuf);
+	php_startup_tracked_temporary_files();
 	zend_reset_lc_ctype_locale();
 	zend_update_current_locale();
 
@@ -2566,6 +2567,8 @@ void php_module_shutdown(void)
 
 	/* Destroys filter & transport registries too */
 	php_shutdown_stream_wrappers(module_number);
+
+	php_shutdown_tracked_temporary_files();
 
 	zend_unregister_ini_entries_ex(module_number, MODULE_PERSISTENT);
 

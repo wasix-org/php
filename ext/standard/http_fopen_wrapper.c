@@ -161,6 +161,32 @@ static bool check_has_header(const char *headers, const char *header) {
 	return 0;
 }
 
+/* The components of a php_uri may be interned or shared, so they are decoded into a new string. */
+static zend_string *php_stream_http_url_decode(const zend_string *component)
+{
+	zend_string *decoded = zend_string_alloc(ZSTR_LEN(component), false);
+	ZSTR_LEN(decoded) = php_url_decode_ex(ZSTR_VAL(decoded), ZSTR_VAL(component), ZSTR_LEN(component));
+	return decoded;
+}
+
+static bool php_stream_http_url_component_has_cntrl(const zend_string *component)
+{
+	if (!component) {
+		return false;
+	}
+
+	zend_string *decoded = php_stream_http_url_decode(component);
+	bool has_cntrl = false;
+	for (size_t i = 0; i < ZSTR_LEN(decoded); i++) {
+		if (iscntrl((unsigned char) ZSTR_VAL(decoded)[i])) {
+			has_cntrl = true;
+			break;
+		}
+	}
+	zend_string_efree(decoded);
+	return has_cntrl;
+}
+
 static zend_result php_stream_handle_proxy_authorization_header(const char *s, smart_str *header)
 {
 	const char *p;
@@ -236,25 +262,21 @@ static bool php_stream_http_response_header_trim(char *http_header_line,
 }
 
 /* Process folding headers of the current line and if there are none, parse last full response
- * header line. It returns NULL if the last header is finished, otherwise it returns updated
- * last header line.  */
-static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *wrapper,
+ * header line. It returns true if the current line was folded into the last header line,
+ * otherwise false.  */
+static bool php_stream_http_response_headers_parse(php_stream_wrapper *wrapper,
 		php_stream *stream, php_stream_context *context, int options,
-		zend_string *last_header_line_str, char *header_line, size_t *header_line_length,
+		smart_str *last_header, char *header_line, size_t *header_line_length,
 		int response_code, zval *response_header,
 		php_stream_http_response_header_info *header_info)
 {
-	char *last_header_line = ZSTR_VAL(last_header_line_str);
-	size_t last_header_line_length = ZSTR_LEN(last_header_line_str);
-	char *last_header_line_end = ZSTR_VAL(last_header_line_str) + ZSTR_LEN(last_header_line_str) - 1;
-
 	/* Process non empty header line. */
 	if (header_line && (*header_line != '\n' && *header_line != '\r')) {
 		/* Removing trailing white spaces. */
 		if (php_stream_http_response_header_trim(header_line, header_line_length) &&
 				*header_line_length == 0) {
 			/* Only spaces so treat as an empty folding header. */
-			return last_header_line_str;
+			return true;
 		}
 
 		/* Process folding headers if starting with a space or a tab. */
@@ -269,17 +291,17 @@ static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *w
 			/* It has to have some characters because it would get returned after the call
 			 * php_stream_http_response_header_trim above. */
 			ZEND_ASSERT(http_folded_header_line_length > 0);
-			/* Concatenate last header line, space and current header line. */
-			zend_string *extended_header_str = zend_string_concat3(
-					last_header_line, last_header_line_length,
-					" ", 1,
-					http_folded_header_line, http_folded_header_line_length);
-			zend_string_efree(last_header_line_str);
-			last_header_line_str = extended_header_str;
-			/* Return new header line. */
-			return last_header_line_str;
+			/* Append space and current header line to the last header line. */
+			smart_str_appendc(last_header, ' ');
+			smart_str_appendl(last_header, http_folded_header_line, http_folded_header_line_length);
+			return true;
 		}
 	}
+
+	zend_string *last_header_line_str = smart_str_extract(last_header);
+	char *last_header_line = ZSTR_VAL(last_header_line_str);
+	size_t last_header_line_length = ZSTR_LEN(last_header_line_str);
+	char *last_header_line_end = ZSTR_VAL(last_header_line_str) + ZSTR_LEN(last_header_line_str) - 1;
 
 	/* Find header separator position. */
 	char *last_header_value = memchr(last_header_line, ':', last_header_line_length);
@@ -292,7 +314,7 @@ static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *w
 				php_stream_wrapper_log_error(wrapper, options,
 					"HTTP invalid response format (space in header name)!");
 				zend_string_efree(last_header_line_str);
-				return NULL;
+				return false;
 			}
 			++last_header_name;
 		}
@@ -310,7 +332,7 @@ static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *w
 		php_stream_wrapper_log_error(wrapper, options,
 				"HTTP invalid response format (no colon in header line)!");
 		zend_string_efree(last_header_line_str);
-		return NULL;
+		return false;
 	}
 
 	bool store_header = true;
@@ -335,9 +357,9 @@ static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *w
 					"HTTP Location header size is over the limit of %d bytes",
 					HTTP_HEADER_MAX_LOCATION_SIZE);
 			zend_string_efree(last_header_line_str);
-			return NULL;
+			return false;
 		}
-		if (header_info->location_len == 0) {
+		if (header_info->location == NULL) {
 			header_info->location = emalloc(last_header_value_len + 1);
 		} else if (header_info->location_len <= last_header_value_len) {
 			header_info->location = erealloc(header_info->location, last_header_value_len + 1);
@@ -394,7 +416,7 @@ static zend_string *php_stream_http_response_headers_parse(php_stream_wrapper *w
 		zend_string_efree(last_header_line_str);
 	}
 
-	return NULL;
+	return false;
 }
 
 static php_stream *php_stream_url_wrap_http_ex(php_stream_wrapper *wrapper,
@@ -411,7 +433,7 @@ static php_stream *php_stream_url_wrap_http_ex(php_stream_wrapper *wrapper,
 	zval *ua_zval = NULL, *tmpzval = NULL, ssl_proxy_peer_name;
 	int reqok = 0;
 	char *http_header_line = NULL;
-	zend_string *last_header_line_str = NULL;
+	smart_str last_header = {0};
 	php_stream_http_response_header_info header_info;
 	char tmp_line[128];
 	size_t chunk_size = 0;
@@ -475,7 +497,7 @@ static php_stream *php_stream_url_wrap_http_ex(php_stream_wrapper *wrapper,
 			request_fulluri = zend_is_true(tmpzval);
 		}
 
-		use_ssl = (ZSTR_LEN(resource->scheme) > 4) && ZSTR_VAL(resource->scheme)[4] == 's';
+		use_ssl = zend_string_equals_literal_ci(resource->scheme, "https");
 		/* choose default ports */
 		if (use_ssl && resource->port == 0)
 			resource->port = 443;
@@ -816,15 +838,16 @@ finish:
 		smart_str scratch = {0};
 
 		/* decode the strings first */
-		ZSTR_LEN(resource->user) = php_url_decode(ZSTR_VAL(resource->user), ZSTR_LEN(resource->user));
-
-		smart_str_append(&scratch, resource->user);
+		zend_string *decoded = php_stream_http_url_decode(resource->user);
+		smart_str_append(&scratch, decoded);
+		zend_string_efree(decoded);
 		smart_str_appendc(&scratch, ':');
 
 		/* Note: password is optional! */
 		if (resource->password) {
-			ZSTR_LEN(resource->password) = php_url_decode(ZSTR_VAL(resource->password), ZSTR_LEN(resource->password));
-			smart_str_append(&scratch, resource->password);
+			decoded = php_stream_http_url_decode(resource->password);
+			smart_str_append(&scratch, decoded);
+			zend_string_efree(decoded);
 		}
 
 		zend_string *scratch_str = smart_str_extract(&scratch);
@@ -1046,12 +1069,12 @@ finish:
 				last_line = false;
 			}
 			
-			if (last_header_line_str != NULL) {
+			if (last_header.s != NULL) {
 				/* Parse last header line. */
-				last_header_line_str = php_stream_http_response_headers_parse(wrapper, stream,
-						context, options, last_header_line_str, http_header_line,
+				bool folded = php_stream_http_response_headers_parse(wrapper, stream,
+						context, options, &last_header, http_header_line,
 						&http_header_line_length, response_code, response_header, &header_info);
-				if (EXPECTED(last_header_line_str == NULL)) {
+				if (EXPECTED(!folded)) {
 					if (UNEXPECTED(header_info.error)) {
 						php_stream_close(stream);
 						stream = NULL;
@@ -1075,20 +1098,20 @@ finish:
 			}
 			if (last_line) {
 				/* For the last line the last header line must be NULL. */
-				ZEND_ASSERT(last_header_line_str == NULL);
+				ZEND_ASSERT(last_header.s == NULL);
 				break;
 			}
 			/* Save current line as the last line so it gets parsed in the next round. */
-			last_header_line_str = zend_string_init(http_header_line, http_header_line_length, 0);
+			smart_str_appendl(&last_header, http_header_line, http_header_line_length);
 		} else {
 			break;
 		}
 	}
 
 	/* If the stream was closed early, we still want to process the last line to keep BC. */
-	if (last_header_line_str != NULL) {
+	if (last_header.s != NULL) {
 		php_stream_http_response_headers_parse(wrapper, stream, context, options,
-				last_header_line_str, NULL, NULL, response_code, response_header, &header_info);
+				&last_header, NULL, NULL, response_code, response_header, &header_info);
 	}
 
 	if (!reqok || (header_info.location != NULL && header_info.follow_location)) {
@@ -1120,24 +1143,13 @@ finish:
 				char *loc_path = NULL;
 				if (*header_info.location != '/') {
 					if (header_info.location_len > 1 && resource->path) {
-						char *s = strrchr(ZSTR_VAL(resource->path), '/');
-						if (!s) {
-							s = ZSTR_VAL(resource->path);
-							if (!ZSTR_LEN(resource->path)) {
-								zend_string_release_ex(resource->path, 0);
-								resource->path = ZSTR_INIT_LITERAL("/", 0);
-								s = ZSTR_VAL(resource->path);
-							} else {
-								*s = '/';
-							}
-						}
-						s[1] = '\0';
-						if (resource->path &&
-							ZSTR_VAL(resource->path)[0] == '/' &&
-							ZSTR_VAL(resource->path)[1] == '\0') {
-							spprintf(&loc_path, 0, "%s%s", ZSTR_VAL(resource->path), header_info.location);
+						/* directory of the current path, up to and including its last '/' */
+						const char *dir = ZSTR_VAL(resource->path);
+						const char *s = strrchr(dir, '/');
+						if (!s || s == dir) {
+							spprintf(&loc_path, 0, "/%s", header_info.location);
 						} else {
-							spprintf(&loc_path, 0, "%s/%s", ZSTR_VAL(resource->path), header_info.location);
+							spprintf(&loc_path, 0, "%.*s/%s", (int) (s - dir + 1), dir, header_info.location);
 						}
 					} else {
 						spprintf(&loc_path, 0, "/%s", header_info.location);
@@ -1177,26 +1189,15 @@ finish:
 			php_uri_struct_free(resource);
 			resource = new_resource;
 
-#define CHECK_FOR_CNTRL_CHARS(val) { \
-	if (val) { \
-		unsigned char *s, *e; \
-		ZSTR_LEN(val) = php_url_decode(ZSTR_VAL(val), ZSTR_LEN(val)); \
-		s = (unsigned char*)ZSTR_VAL(val); e = s + ZSTR_LEN(val); \
-		while (s < e) { \
-			if (iscntrl(*s)) { \
-				php_stream_wrapper_log_error(wrapper, options, "Invalid redirect URL! %s", new_path); \
-				efree(new_path); \
-				goto out; \
-			} \
-			s++; \
-		} \
-	} \
-}
 			/* check for control characters in login, password & path */
 			if (strncasecmp(new_path, "http://", sizeof("http://") - 1) || strncasecmp(new_path, "https://", sizeof("https://") - 1)) {
-				CHECK_FOR_CNTRL_CHARS(resource->user);
-				CHECK_FOR_CNTRL_CHARS(resource->password);
-				CHECK_FOR_CNTRL_CHARS(resource->path);
+				if (php_stream_http_url_component_has_cntrl(resource->user)
+					|| php_stream_http_url_component_has_cntrl(resource->password)
+					|| php_stream_http_url_component_has_cntrl(resource->path)) {
+					php_stream_wrapper_log_error(wrapper, options, "Invalid redirect URL! %s", new_path);
+					efree(new_path);
+					goto out;
+				}
 			}
 			int new_flags = HTTP_WRAPPER_REDIRECTED | (flags & HTTP_WRAPPER_STRIP_AUTH);
 			if (!same_origin) {
@@ -1219,6 +1220,7 @@ finish:
 out:
 
 	smart_str_free(&req_buf);
+	smart_str_free(&last_header);
 
 	if (http_header_line) {
 		efree(http_header_line);
@@ -1262,6 +1264,8 @@ out:
 		if (stream->writepos > stream->readpos) {
 			php_stream_notify_progress_increment(context, stream->writepos - stream->readpos, 0);
 		}
+	} else if (header_info.transfer_encoding) {
+		php_stream_filter_free(header_info.transfer_encoding);
 	}
 
 	return stream;
@@ -1275,16 +1279,15 @@ php_stream *php_stream_url_wrap_http(php_stream_wrapper *wrapper, const char *pa
 
 	ZVAL_UNDEF(&headers);
 
-	zval_ptr_dtor(&BG(last_http_headers));
-	ZVAL_UNDEF(&BG(last_http_headers));
-
 	stream = php_stream_url_wrap_http_ex(
 		wrapper, path, mode, options, opened_path, context,
 		PHP_URL_REDIRECT_MAX, HTTP_WRAPPER_HEADER_INIT, &headers STREAMS_CC);
 
-	if (!Z_ISUNDEF(headers)) {
-		ZVAL_COPY(&BG(last_http_headers), &headers);
+	/* After the request: one made from its notification callback may have stored its own headers here. */
+	zval_ptr_dtor(&BG(last_http_headers));
+	ZVAL_COPY(&BG(last_http_headers), &headers);
 
+	if (!Z_ISUNDEF(headers)) {
 		if (FAILURE == zend_set_local_var_str(
 				"http_response_header", sizeof("http_response_header")-1, &headers, 0)) {
 			zval_ptr_dtor(&headers);

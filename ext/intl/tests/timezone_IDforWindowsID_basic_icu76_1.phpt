@@ -4,6 +4,7 @@ IntlTimeZone::getIDForWindowsID basic test
 intl
 --SKIPIF--
 <?php if (version_compare(INTL_ICU_VERSION, '76.1') < 0) die('skip for ICU >= 76.1'); ?>
+<?php if (version_compare(INTL_ICU_VERSION, '79.1') >= 0) die('skip for ICU < 79.1'); ?>
 --FILE--
 <?php
 
@@ -23,12 +24,12 @@ foreach ($tzs as $tz => $regions) {
   }
 }
 ?>
---EXPECT--
+--EXPECTF--
 ** India Standard Time
 string(13) "Asia/Calcutta"
 ** Pacific Standard Time
 string(19) "America/Los_Angeles"
-string(17) "America/Vancouver"
+string(%d) "%r(America\/Vancouver|America\/Los_Angeles)%r"
 string(19) "America/Los_Angeles"
 string(19) "America/Los_Angeles"
 string(19) "America/Los_Angeles"
