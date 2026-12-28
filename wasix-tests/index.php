@@ -1,5 +1,6 @@
 <?php
 
+require ("./connect-timeout.php");
 require ("./curl.php");
 require ("./gd.php");
 require ("./mail.php");
@@ -29,6 +30,9 @@ switch ($_GET["test"]) {
         break;
     case "ssl-over-fopen":
         test_ssl_over_fopen();
+        break;
+    case "connect-timeout":
+        test_connect_timeout();
         break;
     case "curl":
         test_curl();
