@@ -19,6 +19,7 @@ ALL_TESTS=( \
   pgsql \
   pgsql-pdo \
   ssl-over-fopen \
+  connect-timeout \
   curl \
   gd \
 )
